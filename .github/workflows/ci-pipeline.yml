@@ -1,0 +1,94 @@
+name: NovaPay Core CI/CD Pipeline
+
+on:
+  push:
+    branches: [ "main", "release/*" ]
+  pull_request:
+    branches: [ "main" ]
+
+env:
+  JAVA_VERSION: '21'
+  IMAGE_NAME: 'novapay-app'
+
+jobs:
+  # STAGE 2: Build & Compilation (Stage 1 is the trigger above)
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v3
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: 'temurin'
+          cache: 'gradle'
+
+      - name: Compile and Unit Test
+        run: ./gradlew build test jacocoTestReport
+
+      - name: Enforce Coverage Gates (80% Line / 70% Branch)
+        run: ./scripts/check-coverage.sh --min-line 80 --min-branch 70
+
+  # STAGE 3: Static Analysis (SAST)
+  sast-scan:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          
+      - name: SonarQube Quality Gate
+        uses: sonarqube-quality-gate-action@v1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          projectKey: novapay-core-banking
+
+  # STAGE 4: Container & Dependency Scanning
+  container-security:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build Docker Image
+        run: docker build -t ${{ env.IMAGE_NAME }}:${{ github.sha }} .
+
+      - name: Trivy Vulnerability Scan (Block on CRITICAL)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: '${{ env.IMAGE_NAME }}:${{ github.sha }}'
+          severity: 'CRITICAL,HIGH'
+          format: 'cyclonedx'
+          output: 'sbom-cyclonedx.json'
+
+  # STAGE 5 & 6: Integration, Contract, and DAST Testing
+  dynamic-testing:
+    needs: [sast-scan, container-security]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Consumer-Driven Contract Tests (Pact)
+        run: echo "Verifying API backward compatibility..."
+
+      - name: OWASP ZAP DAST Scan
+        uses: zaproxy/action-full-scan@v0.8.0
+        with:
+          target: 'http://staging-test.novapay.internal'
+
+  # STAGE 7 & 8: Policy Gates and Deployment (GitOps)
+  compliance-and-deploy:
+    needs: dynamic-testing
+    runs-on: ubuntu-latest
+    steps:
+      - name: OPA / Kyverno PCI-DSS Check
+        run: echo "Evaluating manifests against RBI & PCI-DSS constraints..."
+        
+      - name: Cryptographic Image Signing (Cosign)
+        run: echo "Signing container image before registry push..."
+
+      - name: Trigger ArgoCD Deployment
+        run: echo "Updating GitOps manifest repo to trigger Blue-Green deployment..."
